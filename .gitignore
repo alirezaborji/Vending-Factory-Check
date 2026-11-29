@@ -1,0 +1,4 @@
+.pio/
+.vscode/
+include/factory_local.h
+__pycache__/

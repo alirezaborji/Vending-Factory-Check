@@ -1,0 +1,6 @@
+#pragma once
+#define FACTORY_WIFI_SSID "RobotMarket2"
+#define FACTORY_WIFI_PASSWORD "replace-me"
+// OTA defaults and read-only device overrides match Vending.
+// Optionally pin a known firmware SHA-256; leave empty to use advertised digests.
+// #define FACTORY_OTA_SHA256 "64-hex-digits"
