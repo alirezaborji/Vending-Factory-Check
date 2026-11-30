@@ -1,9 +1,25 @@
-# 10 — Standalone RTOS factory check
+# Vending Factory Check
 
-Independent ESP32-CAM PlatformIO project: 4 MB flash, PSRAM, one-bit SD_MMC,
-and an active-low IO0 button. Build/upload only from this directory. The parent
-application is not compiled or modified. No camera initialization; check that
+Standalone ESP32-CAM PlatformIO project: 4 MB flash, PSRAM, one-bit SD_MMC,
+and an active-low IO0 button. Build/upload only from this directory. The Vending application is not compiled or modified. No camera initialization; check that
 IO0 is actually wired to the button and release it during reset.
+
+This is the canonical repository for the factory checker. It can be cloned and
+built by itself, or used as the pinned submodule at
+`Vending_PlatformIO/examples/10-factory-check-standalone`.
+
+```bash
+git clone git@github.com:alirezaborji/Vending-Factory-Check.git
+cd Vending-Factory-Check
+cp include/factory_local.h.example include/factory_local.h
+# Set the local Wi-Fi password, then build.
+pio run -e factory-a
+```
+
+`main` is the stable branch; `develop` is the integration branch. Feature PRs go
+into `develop`, then a release PR promotes `develop` to `main`. See
+[CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and Vending submodule updates.
+GitHub Actions runs host tests and both firmware builds without Wi-Fi secrets.
 
 ## Operator flow
 
@@ -93,14 +109,16 @@ headers and version metadata are checked again on every update.
 
 ## Build, upload and terminal
 
-The private Wi-Fi header is already configured locally. For a fresh copy, copy
+Private Wi-Fi settings are local and are not included in this repository. Copy
 `include/factory_local.h.example` to `include/factory_local.h` and set the password.
 This example has its own platformio.ini, partition table, dependencies and .pio.
-It uses the same pioarduino stable source and Arduino/ESP32 libraries as Vending,
-without importing its database/globals/settings tasks. Upstream stable can move.
+It pins pioarduino 55.03.311 (Arduino-ESP32 3.3.11), the toolchain used for the
+validated factory image, instead of following a moving stable URL. It uses the
+same Arduino/ESP32 library stack as Vending without importing its database, globals
+or application tasks.
 
 ```bash
-cd /home/jonas/robot-market/projects/Vending_PlatformIO/examples/10-factory-check-standalone
+cd Vending-Factory-Check
 pio run -e factory-a
 pio run -e factory-a -t upload --upload-port /dev/ttyUSB0
 pio device monitor -p /dev/ttyUSB0 -b 115200
