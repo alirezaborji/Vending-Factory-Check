@@ -18,6 +18,9 @@ Avoid direct commits to the long-lived branches after initial repository setup.
 Hardware flashing and production OTA remain explicit operator actions; CI never
 flashes devices or publishes firmware binaries.
 
+The pioarduino platform is pinned in `platformio.ini`. Upgrade it in a focused PR
+with CI and device evidence; do not switch back to the moving `stable` URL.
+
 ## Validation
 
 ```bash
