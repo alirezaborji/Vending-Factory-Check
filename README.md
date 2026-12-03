@@ -21,6 +21,49 @@ into `develop`, then a release PR promotes `develop` to `main`. See
 [CONTRIBUTING.md](CONTRIBUTING.md) for the workflow and Vending submodule updates.
 GitHub Actions runs host tests and both firmware builds without Wi-Fi secrets.
 
+## Persistent reset flight recorder
+
+The last **10 boots** are retained in a dedicated `factoryreset` NVS namespace,
+independent of the temporary `factorycheck` self-test markers. The newest entry
+appears first at startup and in `report` / `history`. Older entries are evicted
+only when an eleventh boot is recorded. History survives normal firmware reboots
+and power cycles while NVS is preserved; erasing/repartitioning/replacing NVS can
+remove it. Two CRC-checked snapshot keys alternate on each write, with readback
+verification. A torn/corrupt copy falls back to the other valid copy. If neither
+existing copy is valid, the firmware leaves the data intact and locks OTA.
+
+Each entry shows its boot number, hardware-reported startup reason, last known
+uptime, pass/fail/not-tested totals, failed check names, image ID, last phase, and
+how that session ended. Brownout, power glitch, panic and watchdog resets are
+labelled separately. The next boot closes the preceding entry with the newly
+observed reset reason. Intentional software restarts for the NVS self-test and
+OTA handoff are labelled explicitly; they also count toward the 10 entries.
+
+A small independent FreeRTOS task maintains a CRC-checked retained-RAM heartbeat
+once per second and checkpoints NVS once per minute, including while the test
+worker waits on IO0 or network operations. Test results and planned restarts also
+checkpoint immediately. Failed journal writes latch a health failure and block
+OTA; no background flash writes are started after preparing an OTA restart.
+
+**Uptime is a lower bound, not an exact reset time.** Following cold power loss,
+brownout or power glitch, the last minute of uncheckpointed progress can be lost.
+A same-image warm reset may recover the more recent one-second RTC heartbeat if
+its CRC and boot identity match. Invalid/stale RTC data is ignored. Hardware can
+report a complete voltage collapse as `POWER ON`; the firmware cannot claim a
+brownout diagnosis or measure the power-off duration from that alone. There is
+no wall-clock timestamp requirement or dependency on internet time. Uptime uses
+64 bits, so it remains correct beyond the 32-bit `millis()` rollover.
+
+## Terminal appearance
+
+The console uses cyan framed panels, green PASS ticks, red failures, amber
+incomplete checks, dim explanatory details, aligned metrics, and the reset table.
+It appends complete lines instead of clearing/repainting the screen, so scrollback
+and terminal captures keep the evidence. Serial output from both RTOS tasks is
+serialized. `color off` switches to plain ASCII without ANSI sequences;
+`color on` restores the styled display. Set `FACTORY_TERMINAL_COLOR=0` at build
+time if your monitor does not support ANSI/UTF-8. Commands end with Enter.
+
 ## Operator flow
 
 1. Boot: NVS write/reopen/read/delete, then one deliberate restart to verify persistence.
@@ -33,21 +76,22 @@ GitHub Actions runs host tests and both firmware builds without Wi-Fi secrets.
    Vending version document. The supplied password is in gitignored
    `include/factory_local.h`; it is not printed in terminal.
 6. Check the inactive OTA slot and print the terminal summary.
-7. **Only if all nine prerequisites PASS**, the terminal asks whether to install
+7. **Only if all ten prerequisites PASS**, the terminal asks whether to install
    the latest Vending firmware. Release IO0, then make a **new press and release**
    to confirm. An earlier button-test press or a held-low input cannot confirm OTA.
 8. Refresh Vending's version document, download its configured binary, require the
    exact Content-Length, verify every supported advertised digest, validate the
    ESP image, select it for boot and restart into Vending.
 
-Reports use `[✓] PASS`, `[!] FAIL` and `[-] NOT TESTED`. One FreeRTOS worker owns
-all tests, serial commands and the final button state machine; waits yield to RTOS.
+Reports distinguish PASS, FAIL and NOT TESTED with icons and colors. One FreeRTOS
+worker owns tests, serial commands and the final button state machine. An independent
+RTOS task maintains the reset journal; waits yield to RTOS.
 There is no web report, MQTT, database, permanent report file or application task.
 
 **A failure latches the OTA lock until reboot.** Retesting does not silently clear
 it. Missing checks also block OTA. The terminal `ota` command only rearms the
 physical confirmation; it cannot bypass the same prerequisite checks. The
-prerequisites are NVS read/write, NVS reboot persistence, SD, PSRAM, IO0, Wi-Fi
+prerequisites are NVS read/write, NVS reboot persistence, healthy reset journal, SD, PSRAM, IO0, Wi-Fi
 scan, Wi-Fi/DHCP, valid version endpoint response and OTA readiness. The optional
 raw slot test is not required, but if attempted and failed it also locks OTA.
 
@@ -128,7 +172,8 @@ If the global PlatformIO directory is read-only, use a writable toolchain cache
 through PLATFORMIO_CORE_DIR as appropriate for your host. Upload replaces current
 firmware; different existing partition layouts may conflict with existing data.
 
-Terminal commands (Enter): `report`, `run`, `storage`, `ota`, `help`.
+Terminal commands (Enter): `report`, `history`, `run`, `storage`, `ota`,
+`color on`, `color off`, `help`.
 `storage` destructively tests every sector of the inactive OTA slot with two
 patterns, destroying its old fallback image while preserving boot selection.
 It disarms any pending button confirmation; use `ota` to rearm after success.
@@ -142,6 +187,8 @@ These are functional tests, not flash/SD lifetime or power-loss guarantees.
 ```bash
 g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_policy.cpp -o /tmp/factory-ota-policy
 /tmp/factory-ota-policy
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_reset_journal.cpp -o /tmp/factory-reset-journal
+/tmp/factory-reset-journal
 python3 -m unittest discover -s tests -v
 ```
 
@@ -149,3 +196,8 @@ The C++ checks cover metadata, malformed/conflicting digests, truncation, size
 mismatch, each individual prerequisite and the sticky failure lock. The optional
 HTTP fixture helper and its Python tests remain available for local development;
 they are not the default OTA configuration. Host tests/builds do not prove device behavior.
+
+Reset-journal tests simulate 25 boots, 10-entry rollover, cold and warm reset
+recovery, corrupt and interrupted writes, failed readback, mismatched RTC boot
+identity/image, intentional restarts, saved failures and 100-day uptime. These
+are host tests, not evidence from a physical brownout or watchdog event.

@@ -15,6 +15,9 @@
 #include <MD5Builder.h>
 #include "ota_policy.h"
 #include "factory_config.h"
+#include "reset_history.h"
+#include "terminal.h"
+#include <esp_system.h>
 
 #if MBEDTLS_VERSION_MAJOR >= 3
 #define mbedtls_sha256_starts_ret mbedtls_sha256_starts
@@ -28,10 +31,10 @@ extern "C" bool verifyRollbackLater() { return true; }
 // One FreeRTOS worker owns storage, Wi-Fi, HTTP and serial command handling.
 // No application tasks, database, MQTT, web server or production namespaces.
 namespace {
-enum Test { Nvs, NvsReboot, Sd, Psram, Button, Scan, Wifi, Endpoint,
+enum Test { Nvs, NvsReboot, ResetLog, Sd, Psram, Button, Scan, Wifi, Endpoint,
             OtaReady, OtaStorage, OtaComplete, Count };
 enum State : uint8_t { NotTested, Pass, Fail };
-const char *names[] = {"NVS read/write", "NVS reboot persistence", "SD file I/O",
+const char *names[] = {"NVS read/write", "NVS reboot persistence", "Reset flight recorder", "SD file I/O",
   "PSRAM patterns", "IO0 press/release", "Wi-Fi scan", "Wi-Fi connection/DHCP",
   "Endpoint response", "OTA readiness", "OTA slot storage", "OTA verified handoff"};
 State results[Count] = {};
@@ -56,7 +59,7 @@ uint32_t confirmSince = 0;
 
 void completeOta();
 bool otaEligible() {
-  return FactoryPolicy::eligible(reinterpret_cast<const uint8_t *>(results),
+  return ResetHistory::healthy() && FactoryPolicy::eligible(reinterpret_cast<const uint8_t *>(results),
                                  OtaReady + 1, failureLatched);
 }
 void loadVendingOtaConfig() {
@@ -68,9 +71,9 @@ void loadVendingOtaConfig() {
     versionUrl = primary + p.getString("otaVersion", "wp-content/versionOTA.md");
     p.end();
   }
-  Serial.println("[i] Vending version URL: " + versionUrl);
-  Serial.println("[i] Vending firmware URL: " + firmwareUrl);
-  Serial.println(FACTORY_OTA_VERIFY_TLS ? "[i] TLS: configured CA verification" :
+  Terminal::println("[i] Vending version URL: " + versionUrl);
+  Terminal::println("[i] Vending firmware URL: " + firmwareUrl);
+  Terminal::println(FACTORY_OTA_VERIFY_TLS ? "[i] TLS: configured CA verification" :
     "[i] TLS: Vending USE_CA_CERT=0 (certificate verification disabled)");
 }
 
@@ -78,25 +81,35 @@ void pauseMs(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 void report(Test test, State state, const String &detail) {
   results[test] = state;
   if (state == Fail) { failureLatched = true; otaArmed = false; }
-  const char *symbol = state == Pass ? "[✓] PASS" : state == Fail ? "[!] FAIL" : "[-] NOT TESTED";
-  Serial.printf("%s | %s | %s\n", symbol, names[test], detail.c_str());
+  Terminal::result(names[test], state, detail);
+  unsigned passed = 0, failed = 0, skipped = 0;
+  uint32_t failedTests = 0;
+  for (unsigned i = 0; i < Count; ++i) {
+    passed += results[i] == Pass; failed += results[i] == Fail; skipped += results[i] == NotTested;
+    if (results[i] == Fail) failedTests |= 1u << i;
+  }
+  if (!ResetHistory::results(passed, failed, skipped, names[test], failedTests)) {
+    results[ResetLog] = Fail; failureLatched = true; otaArmed = false;
+    Terminal::result(names[ResetLog], Fail, "could not persist the reset checkpoint; OTA locked");
+  }
 }
 void summary() {
   unsigned passed = 0, failed = 0, skipped = 0;
-  Serial.println("\n=========== FACTORY REPORT ===========");
+  Terminal::section("SESSION REPORT");
   for (int i = 0; i < Count; ++i) {
     passed += results[i] == Pass; failed += results[i] == Fail;
     skipped += results[i] == NotTested;
-    Serial.printf("%s %s\n", results[i] == Pass ? "[✓]" : results[i] == Fail ? "[!]" : "[-]", names[i]);
+    Terminal::result(names[i], results[i], "");
   }
-  // Production firmware takes over after OTA; this report cannot certify its boot.
-  bool accepted = true;
+  bool accepted = !failureLatched;
   for (int i = 0; i < Count; ++i)
     if (i != OtaStorage && results[i] != Pass) accepted = false;
-  Serial.printf("%u passed, %u failed, %u not tested\n", passed, failed, skipped);
-  Serial.println(failed ? "[!] FACTORY FAILED" : accepted ? "[✓] FACTORY ACCEPTED" : "[-] FACTORY INCOMPLETE");
-  Serial.printf("Image=%s, heap=%u, PSRAM free=%u\n", FACTORY_IMAGE_ID,
-                ESP.getFreeHeap(), ESP.getFreePsram());
+  Terminal::row("CHECKS", String(passed) + " PASS   /   " + failed + " FAIL   /   " + skipped + " NOT TESTED");
+  Terminal::row("UPTIME", Terminal::duration(ResetHistory::uptimeMs()));
+  Terminal::row("MEMORY", String(ESP.getFreeHeap()) + " B heap   /   " + ESP.getFreePsram() + " B PSRAM free");
+  Terminal::row("OTA INTERLOCK", failureLatched || !ResetHistory::healthy() ? "LOCKED UNTIL REBOOT" : otaEligible() ? "READY FOR PHYSICAL IO0 CONFIRMATION" : "WAITING FOR REQUIRED CHECKS");
+  Terminal::verdict(failed || failureLatched ? "! FACTORY FAILED  /  OTA BLOCKED" : accepted ? "FACTORY CHECKS + OTA HANDOFF COMPLETE" : "FACTORY SESSION INCOMPLETE", failed || failureLatched ? Fail : accepted ? Pass : NotTested);
+  ResetHistory::print();
 }
 
 uint8_t pattern(size_t offset, unsigned pass) {
@@ -143,18 +156,18 @@ bool nvsTestAndResume() {
       ok = p.putUInt("magic", SessionMagic) == sizeof(uint32_t) &&
            p.putUChar("stage", 1) == 1;
       p.end();
-      if (ok) {
-        Serial.println("[i] Restarting once to verify NVS persistence...");
+      if (ok && ResetHistory::plannedRestart(ResetJournal::Intent::NvsCheck)) {
+        Terminal::println("[i] Restarting once to verify NVS persistence...");
         Serial.flush(); pauseMs(200); ESP.restart();
       }
-      report(NvsReboot, Fail, "could not commit restart marker");
+      report(NvsReboot, Fail, "could not commit NVS or reset-history restart marker");
       return false;
     }
   }
   p.end();
   nvs_stats_t stats = {};
   if (nvs_get_stats(nullptr, &stats) == ESP_OK)
-    Serial.printf("[i] NVS entries used=%u free=%u total=%u\n",
+    Terminal::printf("[i] NVS entries used=%u free=%u total=%u\n",
       unsigned(stats.used_entries), unsigned(stats.free_entries), unsigned(stats.total_entries));
   return true;
 }
@@ -179,7 +192,7 @@ void testPsram() {
     for (size_t base = 0; base < bytes && ok; base += sizeof(io)) {
       for (size_t i = base; i < base + sizeof(io); ++i) {
         if (memory[i] != pattern(i, pass)) {
-          Serial.printf("[!] PSRAM mismatch offset=%u pass=%u\n", unsigned(i), pass);
+          Terminal::printf("[!] PSRAM mismatch offset=%u pass=%u\n", unsigned(i), pass);
           ok = false; break;
         }
       }
@@ -217,7 +230,7 @@ void testSd() {
       ok = f.read(io, n) == n;
       for (size_t i = 0; i < n && ok; ++i) {
         ok = io[i] == pattern(base + i, pass);
-        if (!ok) Serial.printf("[!] SD mismatch offset=%u pass=%u\n", unsigned(base + i), pass);
+        if (!ok) Terminal::printf("[!] SD mismatch offset=%u pass=%u\n", unsigned(base + i), pass);
       }
       pauseMs(1);
     }
@@ -225,7 +238,7 @@ void testSd() {
     bool removed = SD_MMC.remove(TestFile);
     ok = removed && ok;
   }
-  Serial.printf("[i] SD capacity=%llu MB, elapsed=%lu ms\n",
+  Terminal::printf("[i] SD capacity=%llu MB, elapsed=%lu ms\n",
     static_cast<unsigned long long>(SD_MMC.cardSize() / (1024 * 1024)),
     static_cast<unsigned long>(millis() - start));
   report(Sd, ok ? Pass : Fail, "four file patterns, close/reopen/readback/delete");
@@ -243,10 +256,10 @@ bool stableLevel(int level, uint32_t timeout) {
 }
 void testButton() {
   pinMode(ButtonPin, INPUT_PULLUP);
-  Serial.println("[i] IO0: release the button, then PRESS and RELEASE when prompted.");
+  Terminal::println("[i] IO0: release the button, then PRESS and RELEASE when prompted.");
   bool ok = stableLevel(HIGH, ButtonTimeoutMs);
-  if (ok) { Serial.println("[i] PRESS IO0 now (30 seconds)."); ok = stableLevel(LOW, ButtonTimeoutMs); }
-  if (ok) { Serial.println("[i] RELEASE IO0 now (30 seconds)."); ok = stableLevel(HIGH, ButtonTimeoutMs); }
+  if (ok) { Terminal::println("[i] PRESS IO0 now (30 seconds)."); ok = stableLevel(LOW, ButtonTimeoutMs); }
+  if (ok) { Terminal::println("[i] RELEASE IO0 now (30 seconds)."); ok = stableLevel(HIGH, ButtonTimeoutMs); }
   report(Button, ok ? Pass : Fail, ok ? "released -> pressed -> released, debounced" : "transition timed out");
 }
 
@@ -349,7 +362,7 @@ void testOtaStorage() {
   otaArmed = false;
   const auto *p = otaTarget();
   if (!p) { report(OtaStorage, Fail, "no safe inactive slot"); return; }
-  Serial.printf("[i] Erasing/writing entire inactive %s; its old image will be lost.\n", p->label);
+  Terminal::printf("[i] Erasing/writing entire inactive %s; its old image will be lost.\n", p->label);
   bool ok = true;
   // Alternating and address-derived patterns exercise every byte sector by sector.
   for (unsigned pass = 2; pass < 4 && ok; ++pass) {
@@ -359,7 +372,7 @@ void testOtaStorage() {
         esp_partition_write(p, base, io, sizeof(io)) == ESP_OK &&
         esp_partition_read(p, base, readback, sizeof(readback)) == ESP_OK &&
         memcmp(io, readback, sizeof(io)) == 0;
-      if (!ok) Serial.printf("[!] OTA flash mismatch/error at offset=%u\n", unsigned(base));
+      if (!ok) Terminal::printf("[!] OTA flash mismatch/error at offset=%u\n", unsigned(base));
       pauseMs(1);
     }
   }
@@ -414,7 +427,7 @@ bool mergeDigestHeader(String text, FactoryPolicy::Metadata &m) {
 void completeOta() {
   otaArmed = false;
   if (!otaEligible()) {
-    Serial.println("[!] OTA BLOCKED: every prerequisite must PASS; any failure locks OTA until reboot."); return;
+    Terminal::println("[!] OTA BLOCKED: every prerequisite must PASS; any failure locks OTA until reboot."); return;
   }
   // Refresh at the operator's press so the current advertised version is used.
   if (!readMetadata(latestMetadata)) {
@@ -448,8 +461,8 @@ void completeOta() {
   if (!valid) {
     http.end(); report(OtaComplete, Fail, "HTTP/size/encoding/digest metadata invalid or conflicting; no flash writes"); return;
   }
-  Serial.printf("[i] Latest Vending %s, bytes=%d, target=%s\n", metadata.version.c_str(), size, target->label);
-  Serial.printf("[i] Advertised SHA256=%s MD5=%s\n", metadata.sha256.empty() ? "absent" : "present", metadata.md5.empty() ? "absent" : "present");
+  Terminal::printf("[i] Latest Vending %s, bytes=%d, target=%s\n", metadata.version.c_str(), size, target->label);
+  Terminal::printf("[i] Advertised SHA256=%s MD5=%s\n", metadata.sha256.empty() ? "absent" : "present", metadata.md5.empty() ? "absent" : "present");
   if (!Update.begin(size, U_FLASH)) {
     http.end(); report(OtaComplete, Fail, "Update.begin failed"); return;
   }
@@ -482,32 +495,33 @@ void completeOta() {
     (metadata.sha256.empty() || metadata.sha256 == hex) &&
     (metadata.md5.empty() || metadata.md5 == md5.toString().c_str());
   http.end();
-  Serial.printf("[i] Download received=%u expected=%d; SHA256=%s\n", unsigned(received), size, hex);
-  if (!ok || !otaEligible() || !saveOtaMarker(target->address)) {
-    Update.abort(); clearOtaMarker();
+  Terminal::printf("[i] Download received=%u expected=%d; SHA256=%s\n", unsigned(received), size, hex);
+  if (!ok || !otaEligible() || !saveOtaMarker(target->address) ||
+      !ResetHistory::plannedRestart(ResetJournal::Intent::OtaHandoff)) {
+    Update.abort(); clearOtaMarker(); ResetHistory::cancelRestart();
     report(OtaComplete, Fail, "transfer/hash/write/prerequisite/session failure; boot unchanged"); return;
   }
   if (metadata.sha256.empty() && metadata.md5.empty())
-    Serial.println("[i] No external hash supplied; calculated SHA256 is informational. ESP image validation remains required.");
+    Terminal::println("[i] No external hash supplied; calculated SHA256 is informational. ESP image validation remains required.");
   // Update.end validates the complete ESP image and selects the boot partition.
   if (!Update.end() || !Update.isFinished()) {
-    clearOtaMarker(); report(OtaComplete, Fail, "ESP image validation/finalization failed"); return;
+    clearOtaMarker(); ResetHistory::cancelRestart(); report(OtaComplete, Fail, "ESP image validation/finalization failed"); return;
   }
   report(OtaComplete, Pass, "complete file, available digests and ESP image verified; Vending selected for boot");
   summary();
-  Serial.println("[i] Restarting into Vending. Factory checker ends here; production boot is not yet verified.");
+  Terminal::println("[i] Restarting into Vending. Factory checker ends here; production boot is not yet verified.");
   Serial.flush(); pauseMs(200); ESP.restart();
 }
 
 void armOta() {
   otaArmed = false;
   if (!otaEligible()) {
-    Serial.println("[!] OTA BLOCKED: all required checks must PASS; a failure locks OTA until reboot."); return;
+    Terminal::println("[!] OTA BLOCKED: all required checks must PASS; a failure locks OTA until reboot."); return;
   }
   otaArmed = true; confirmPhase = 0;
   confirmLevel = digitalRead(ButtonPin); confirmSince = millis();
-  Serial.println("[i] All prerequisites PASS. Install latest Vending firmware?");
-  Serial.println("[i] Release IO0, then PRESS and RELEASE IO0 again to confirm OTA. This replaces the factory checker.");
+  Terminal::println("[i] All prerequisites PASS. Install latest Vending firmware?");
+  Terminal::println("[i] Release IO0, then PRESS and RELEASE IO0 again to confirm OTA. This replaces the factory checker.");
 }
 void pollOtaButton() {
   if (!otaArmed || !otaEligible()) return;
@@ -526,16 +540,28 @@ void verifyOtaBoot() {
 
 void suite() {
   otaArmed = false;
-  testPsram(); testSd(); testButton(); testNetwork(); testOtaReady(); summary(); armOta();
+  Terminal::section("AUTOMATIC HARDWARE CHECKS");
+  ResetHistory::phase("PSRAM pattern test"); testPsram();
+  ResetHistory::phase("SD file patterns"); testSd();
+  ResetHistory::phase("waiting for IO0 test"); testButton();
+  ResetHistory::phase("Wi-Fi + metadata test"); testNetwork();
+  ResetHistory::phase("OTA readiness"); testOtaReady();
+  ResetHistory::phase("session report"); summary(); armOta();
+  ResetHistory::phase(otaArmed ? "waiting for OTA confirmation" : "idle / OTA locked");
 }
 void help() {
-  Serial.println("\n[i] Commands (Enter): report | run | storage | ota | help");
-  Serial.println("[i] storage overwrites the inactive OTA slot. ota asks for physical IO0 confirmation after every prerequisite passes.");
-  Serial.println("[i] A failure locks OTA until reboot. No NVS erase, SD format or production settings writes.");
+  Terminal::section("OPERATOR CONSOLE");
+  Terminal::row("report / history", "Current checks / last 10 boots");
+  Terminal::row("run / storage / ota", "Retest / destructive slot test / arm IO0 confirmation");
+  Terminal::row("color on / color off", "ANSI colors / plain ASCII for simple serial monitors");
+  Terminal::row("help", "Show this command card");
+  Terminal::println("[i] storage overwrites the inactive OTA slot. ota asks for physical IO0 confirmation after every prerequisite passes.");
+  Terminal::println("[i] A failure locks OTA until reboot. No NVS erase, SD format or production settings writes.");
 }
 void worker(void *) {
   pauseMs(1500);
-  Serial.printf("\n=== Factory check / %s / ESP32-CAM / RTOS ===\n", FACTORY_IMAGE_ID);
+  report(ResetLog, ResetHistory::healthy() ? Pass : Fail,
+    ResetHistory::healthy() ? "10-boot NVS journal verified; 60 s checkpoints + 1 s warm heartbeat" : "reset history unavailable; OTA locked");
   loadVendingOtaConfig();
   nvsTestAndResume();
   if (pendingOta) { verifyOtaBoot(); summary(); }
@@ -547,6 +573,9 @@ void worker(void *) {
       if (c == '\r' || c == '\n') {
         command.trim();
         if (command == "report") summary();
+        else if (command == "history") ResetHistory::print();
+        else if (command == "color on") { Terminal::colors(true); summary(); }
+        else if (command == "color off") { Terminal::colors(false); summary(); }
         else if (command == "run") suite();
         else if (command == "storage") { testOtaStorage(); summary(); }
         else if (command == "ota") armOta();
@@ -554,6 +583,8 @@ void worker(void *) {
         command = "";
       } else if (command.length() < 40) command += c;
     }
+    if (!ResetHistory::healthy() && results[ResetLog] != Fail)
+      report(ResetLog, Fail, "background checkpoint failed; OTA locked");
     pollOtaButton();
     pauseMs(20);
   }
@@ -562,7 +593,14 @@ void worker(void *) {
 
 void setup() {
   Serial.begin(115200);
-  if (xTaskCreate(worker, "factory-check", 12288, nullptr, 1, nullptr) != pdPASS)
-    Serial.println("[!] FAIL | RTOS | factory task allocation failed");
+  Terminal::begin();
+  Terminal::banner(FACTORY_IMAGE_ID);
+  ResetHistory::begin(static_cast<uint32_t>(esp_reset_reason()), FACTORY_IMAGE_ID, names, Count);
+  ResetHistory::results(0, 0, Count, "startup");
+  ResetHistory::print();
+  if (xTaskCreate(worker, "factory-check", 12288, nullptr, 1, nullptr) != pdPASS) {
+    ResetHistory::results(0, 1, Count - 1, "factory task allocation failed");
+    Terminal::println("[!] FAIL | RTOS | factory task allocation failed");
+  }
 }
 void loop() { vTaskDelay(pdMS_TO_TICKS(1000)); }

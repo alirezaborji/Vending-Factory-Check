@@ -5,6 +5,9 @@
 #if __has_include("factory_local.h")
 #include "factory_local.h"
 #endif
+#ifndef FACTORY_TERMINAL_COLOR
+#define FACTORY_TERMINAL_COLOR 1
+#endif
 #ifndef FACTORY_WIFI_SSID
 #define FACTORY_WIFI_SSID ""
 #endif

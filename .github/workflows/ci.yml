@@ -25,6 +25,10 @@ jobs:
           /tmp/factory-ota-policy
       - name: HTTP fixture tests
         run: python3 -m unittest discover -s tests -v
+      - name: Persistent reset journal tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I include tests/test_reset_journal.cpp -o /tmp/factory-reset-journal
+          /tmp/factory-reset-journal
   firmware:
     runs-on: ubuntu-latest
     timeout-minutes: 25
