@@ -17,6 +17,9 @@
 #include "factory_config.h"
 #include "reset_history.h"
 #include "terminal.h"
+#include "operator_view.h"
+#include "ota_confirmation.h"
+#include "wifi_entry.h"
 #include <esp_system.h>
 
 #if MBEDTLS_VERSION_MAJOR >= 3
@@ -38,6 +41,8 @@ const char *names[] = {"NVS read/write", "NVS reboot persistence", "Reset flight
   "PSRAM patterns", "IO0 press/release", "Wi-Fi scan", "Wi-Fi connection/DHCP",
   "Endpoint response", "OTA readiness", "OTA slot storage", "OTA verified handoff"};
 State results[Count] = {};
+String lastDetails[Count];
+uint8_t displayedChecks[OperatorView::CheckCount] = {};
 constexpr char Namespace[] = "factorycheck";
 constexpr char TestFile[] = "/factory-check.tmp";
 constexpr uint32_t SessionMagic = 0xFC102603;
@@ -53,11 +58,11 @@ String versionUrl = FACTORY_VERSION_URL;
 FactoryPolicy::Metadata latestMetadata;
 bool failureLatched = false;
 bool otaArmed = false;
-unsigned confirmPhase = 0;
-int confirmLevel = HIGH;
-uint32_t confirmSince = 0;
+OtaConfirmation otaConfirmation;
+bool otaSkipped = false;
 
 void completeOta();
+void showUpdateChoice();
 bool otaEligible() {
   return ResetHistory::healthy() && FactoryPolicy::eligible(reinterpret_cast<const uint8_t *>(results),
                                  OtaReady + 1, failureLatched);
@@ -80,7 +85,8 @@ void loadVendingOtaConfig() {
 void pauseMs(uint32_t ms) { vTaskDelay(pdMS_TO_TICKS(ms)); }
 void report(Test test, State state, const String &detail) {
   results[test] = state;
-  if (state == Fail) { failureLatched = true; otaArmed = false; }
+  lastDetails[test] = detail.substring(0, 256);
+  if (state == Fail) { failureLatched = true; otaArmed = false; otaConfirmation.cancel(); }
   Terminal::result(names[test], state, detail);
   unsigned passed = 0, failed = 0, skipped = 0;
   uint32_t failedTests = 0;
@@ -89,11 +95,32 @@ void report(Test test, State state, const String &detail) {
     if (results[i] == Fail) failedTests |= 1u << i;
   }
   if (!ResetHistory::results(passed, failed, skipped, names[test], failedTests)) {
-    results[ResetLog] = Fail; failureLatched = true; otaArmed = false;
+    results[ResetLog] = Fail; failureLatched = true; otaArmed = false; otaConfirmation.cancel();
     Terminal::result(names[ResetLog], Fail, "could not persist the reset checkpoint; OTA locked");
   }
+  if (!Terminal::diagnosticsEnabled()) {
+    uint32_t changed = (1u << test) | (results[ResetLog] == Fail ? 1u << ResetLog : 0);
+    for (size_t i = 0; i < OperatorView::CheckCount; ++i) {
+      const auto &check = OperatorView::Checks[i];
+      if (!(check.mask & changed)) continue;
+      uint8_t status = OperatorView::state(reinterpret_cast<const uint8_t *>(results), Count, check.mask);
+      if (status && status != displayedChecks[i]) {
+        displayedChecks[i] = status;
+        Terminal::operatorText(OperatorView::result(check.name, status), status);
+      }
+    }
+    if (test == OtaComplete && state == Fail)
+      Terminal::operatorText(OperatorView::card("INSTALLATION STOPPED", "The software could not be installed. Contact support."), Fail);
+  }
+
 }
 void summary() {
+  if (!Terminal::diagnosticsEnabled()) {
+    Terminal::operatorText(OperatorView::summary(reinterpret_cast<const uint8_t *>(results), Count,
+      failureLatched, ResetHistory::healthy(), ResetHistory::uptimeMs()),
+      failureLatched || !ResetHistory::healthy() ? Fail : otaEligible() ? Pass : NotTested);
+    return;
+  }
   unsigned passed = 0, failed = 0, skipped = 0;
   Terminal::section("SESSION REPORT");
   for (int i = 0; i < Count; ++i) {
@@ -157,6 +184,7 @@ bool nvsTestAndResume() {
            p.putUChar("stage", 1) == 1;
       p.end();
       if (ok && ResetHistory::plannedRestart(ResetJournal::Intent::NvsCheck)) {
+        Terminal::operatorText(OperatorView::card("QUICK RESTART", "The device is checking its saved settings. It will restart once. Please keep the power connected."));
         Terminal::println("[i] Restarting once to verify NVS persistence...");
         Serial.flush(); pauseMs(200); ESP.restart();
       }
@@ -256,10 +284,17 @@ bool stableLevel(int level, uint32_t timeout) {
 }
 void testButton() {
   pinMode(ButtonPin, INPUT_PULLUP);
+  Terminal::operatorText("\n  Button check: release the button marked IO0.\n");
   Terminal::println("[i] IO0: release the button, then PRESS and RELEASE when prompted.");
   bool ok = stableLevel(HIGH, ButtonTimeoutMs);
-  if (ok) { Terminal::println("[i] PRESS IO0 now (30 seconds)."); ok = stableLevel(LOW, ButtonTimeoutMs); }
-  if (ok) { Terminal::println("[i] RELEASE IO0 now (30 seconds)."); ok = stableLevel(HIGH, ButtonTimeoutMs); }
+  if (ok) {
+    Terminal::operatorText(OperatorView::card("YOUR TURN", "Press the IO0 button now, then release it. You have 30 seconds."));
+    ok = stableLevel(LOW, ButtonTimeoutMs);
+  }
+  if (ok) {
+    Terminal::operatorText("  Button pressed. Please release it.\n");
+    ok = stableLevel(HIGH, ButtonTimeoutMs);
+  }
   report(Button, ok ? Pass : Fail, ok ? "released -> pressed -> released, debounced" : "transition timed out");
 }
 
@@ -315,7 +350,64 @@ bool readMetadata(FactoryPolicy::Metadata &metadata) {
   return ok;
 }
 
-void testNetwork() {
+bool wifiConnected() {
+  return WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0,0,0,0);
+}
+bool connectWifi(const char *ssid, const char *password) {
+  WiFi.setAutoReconnect(false);
+  WiFi.disconnect(false, false); // Keep NVS and the driver; replace only this connection.
+  pauseMs(100);
+  WiFi.begin(ssid, password);
+  uint32_t start = millis();
+  while (!wifiConnected() && millis() - start < NetworkTimeoutMs) pauseMs(100);
+  bool connected = wifiConnected();
+  if (connected) WiFi.setAutoReconnect(true);
+  return connected;
+}
+bool askForWifi() {
+  WifiEntry::Input input;
+  command = "";
+  Terminal::operatorText(OperatorView::wifiNamePrompt());
+  ResetHistory::phase("waiting for Wi-Fi name");
+  uint32_t lastInput = millis();
+  for (;;) {
+    if (millis() - lastInput >= WifiEntryIdleTimeoutMs) {
+      input.clear();
+      Terminal::operatorText(OperatorView::card("WI-FI SETUP PAUSED", "No entry was received in time. Wi-Fi is not connected. Type wifi later to enter the network details."), Fail);
+      return false;
+    }
+    for (unsigned n = 0; n < 64 && Serial.available(); ++n) {
+      int byte = Serial.read();
+      if (byte < 0) break;
+      lastInput = millis();
+      auto event = input.feed(static_cast<uint8_t>(byte));
+      if (event == WifiEntry::Event::NeedPassword) {
+        Terminal::operatorText(OperatorView::wifiPasswordPrompt());
+        ResetHistory::phase("waiting for Wi-Fi password");
+      } else if (event == WifiEntry::Event::InvalidName) {
+        Terminal::operatorText(OperatorView::card("CHECK THE NETWORK NAME", "The network name is missing or too long. Enter the Wi-Fi name again, then send it."));
+      } else if (event == WifiEntry::Event::InvalidPassword) {
+        Terminal::operatorText(OperatorView::card("CHECK THE PASSWORD", "Enter the password again. Use 8 to 63 characters, or send an empty line for an open network."));
+      } else if (event == WifiEntry::Event::Cancelled) {
+        Terminal::operatorText(OperatorView::card("WI-FI SETUP CANCELLED", "No connection was made. You can still view the device results. Software installation stays blocked."));
+        return false;
+      } else if (event == WifiEntry::Event::Ready) {
+        Terminal::operatorText(OperatorView::card("CONNECTING TO WI-FI", "Password received. Please wait while the device connects."));
+        ResetHistory::phase("connecting to entered Wi-Fi");
+        bool connected = connectWifi(input.name(), input.password());
+        input.clear(); // Erase all input buffers after the driver has consumed the credentials.
+        if (connected) return true;
+        input.reset();
+        lastInput = millis();
+        Terminal::operatorText(OperatorView::wifiNamePrompt(true));
+        ResetHistory::phase("waiting for Wi-Fi name");
+      }
+    }
+    pauseMs(10); // The independent reset-journal task continues while input is pending.
+  }
+}
+void testNetwork(bool askFirst = false) {
+  otaArmed = false; otaConfirmation.cancel();
   WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -324,20 +416,25 @@ void testNetwork() {
   for (int i = 0; i < found; ++i) if (WiFi.SSID(i) == FACTORY_WIFI_SSID) benchSeen = true;
   report(Scan, found >= 0 ? Pass : Fail, String("networks=") + found + ", bench AP seen=" + benchSeen);
   WiFi.scanDelete();
-  if (!strlen(FACTORY_WIFI_SSID)) {
-    report(Wifi, NotTested, "configure private bench SSID/password");
-    report(Endpoint, NotTested, "Wi-Fi not configured"); return;
+  if (askFirst) {
+    WiFi.setAutoReconnect(false);
+    WiFi.disconnect(false, false);
+    pauseMs(100);
   }
-  WiFi.begin(FACTORY_WIFI_SSID, FACTORY_WIFI_PASSWORD);
-  uint32_t start = millis();
-  while ((WiFi.status() != WL_CONNECTED || WiFi.localIP() == IPAddress(0,0,0,0)) &&
-         millis() - start < NetworkTimeoutMs) pauseMs(100);
-  bool connected = WiFi.status() == WL_CONNECTED && WiFi.localIP() != IPAddress(0,0,0,0);
+  bool connected = !askFirst && wifiConnected();
+  if (!connected && !askFirst && strlen(FACTORY_WIFI_SSID)) {
+    Terminal::operatorText("\n  Connecting to the configured Wi-Fi network...\n");
+    connected = connectWifi(FACTORY_WIFI_SSID, FACTORY_WIFI_PASSWORD);
+  }
+  // Credential entry is part of this still-pending check. Do not clear any
+  // latched hardware/test failure when an operator corrects the network details.
+  if (!connected) connected = askForWifi();
   report(Wifi, connected ? Pass : Fail, connected ? WiFi.localIP().toString() +
-    ", RSSI=" + WiFi.RSSI() : "connection/DHCP timeout");
+    ", RSSI=" + WiFi.RSSI() : "operator cancelled Wi-Fi setup or input timed out");
   if (!connected) {
     report(Endpoint, NotTested, "requires connected Wi-Fi"); return;
   }
+  Terminal::operatorText(OperatorView::wifiConnected(WiFi.localIP().toString().c_str()), Pass);
   bool ok = readMetadata(latestMetadata);
   report(Endpoint, ok ? Pass : Fail, ok ? String("Vending metadata complete; latest=") +
     latestMetadata.version.c_str() : "Vending version response incomplete/invalid/unreachable");
@@ -425,10 +522,11 @@ bool mergeDigestHeader(String text, FactoryPolicy::Metadata &m) {
   return true;
 }
 void completeOta() {
-  otaArmed = false;
+  otaArmed = false; otaConfirmation.cancel();
   if (!otaEligible()) {
-    Terminal::println("[!] OTA BLOCKED: every prerequisite must PASS; any failure locks OTA until reboot."); return;
+    Terminal::operatorText(OperatorView::card("INSTALLATION NOT AVAILABLE", "A check needs attention. See the report before trying again."), Fail); return;
   }
+  Terminal::operatorText(OperatorView::card("INSTALLING SOFTWARE", "Keep the power connected. Please wait until the device restarts."));
   // Refresh at the operator's press so the current advertised version is used.
   if (!readMetadata(latestMetadata)) {
     report(OtaComplete, Fail, "could not refresh complete Vending version metadata"); return;
@@ -513,24 +611,36 @@ void completeOta() {
   Serial.flush(); pauseMs(200); ESP.restart();
 }
 
-void armOta() {
-  otaArmed = false;
-  if (!otaEligible()) {
-    Terminal::println("[!] OTA BLOCKED: all required checks must PASS; a failure locks OTA until reboot."); return;
+void showUpdateChoice() {
+  // Whenever YES is offered, the physical listener must actually be active.
+  // Skip stays cancelled until the operator explicitly asks with install.
+  if (!otaSkipped && otaEligible() && !otaArmed) {
+    otaConfirmation.arm(true, digitalRead(ButtonPin) == LOW, millis());
+    otaArmed = otaConfirmation.active();
   }
-  otaArmed = true; confirmPhase = 0;
-  confirmLevel = digitalRead(ButtonPin); confirmSince = millis();
-  Terminal::println("[i] All prerequisites PASS. Install latest Vending firmware?");
-  Terminal::println("[i] Release IO0, then PRESS and RELEASE IO0 again to confirm OTA. This replaces the factory checker.");
+  Terminal::operatorText(OperatorView::updateChoice(reinterpret_cast<const uint8_t *>(results), Count,
+    failureLatched, ResetHistory::healthy(), otaSkipped), otaSkipped ? NotTested : otaEligible() ? Pass : Fail);
+}
+void armOta() {
+  otaSkipped = false;
+  bool eligible = otaEligible();
+  otaConfirmation.arm(eligible, digitalRead(ButtonPin) == LOW, millis());
+  otaArmed = otaConfirmation.active();
+  showUpdateChoice();
+  ResetHistory::phase(otaArmed ? "waiting for OTA confirmation" : "idle / OTA locked");
+}
+void skipOta() {
+  otaConfirmation.cancel(); otaArmed = false; otaSkipped = true;
+  ResetHistory::phase("software update skipped");
+  showUpdateChoice();
 }
 void pollOtaButton() {
-  if (!otaArmed || !otaEligible()) return;
-  int level = digitalRead(ButtonPin);
-  if (level != confirmLevel) { confirmLevel = level; confirmSince = millis(); }
-  if (millis() - confirmSince < 50) return;
-  if (confirmPhase == 0 && level == HIGH) confirmPhase = 1;
-  else if (confirmPhase == 1 && level == LOW) confirmPhase = 2;
-  else if (confirmPhase == 2 && level == HIGH) completeOta();
+  if (!otaArmed) return;
+  bool eligible = otaEligible();
+  bool accepted = otaConfirmation.poll(eligible, digitalRead(ButtonPin) == LOW, millis());
+  otaArmed = otaConfirmation.active();
+  if (!eligible) { showUpdateChoice(); return; }
+  if (accepted) completeOta();
 }
 
 void verifyOtaBoot() {
@@ -539,17 +649,21 @@ void verifyOtaBoot() {
 }
 
 void suite() {
-  otaArmed = false;
+  otaArmed = false; otaSkipped = false; otaConfirmation.cancel();
+  for (auto &status : displayedChecks) status = 0;
+  Terminal::operatorText("\n  Checking the device. Please wait...\n\n");
   Terminal::section("AUTOMATIC HARDWARE CHECKS");
   ResetHistory::phase("PSRAM pattern test"); testPsram();
   ResetHistory::phase("SD file patterns"); testSd();
   ResetHistory::phase("waiting for IO0 test"); testButton();
   ResetHistory::phase("Wi-Fi + metadata test"); testNetwork();
   ResetHistory::phase("OTA readiness"); testOtaReady();
-  ResetHistory::phase("session report"); summary(); armOta();
+  ResetHistory::phase("session report"); summary();
+  armOta();
   ResetHistory::phase(otaArmed ? "waiting for OTA confirmation" : "idle / OTA locked");
 }
 void help() {
+  if (!Terminal::diagnosticsEnabled()) { Terminal::operatorText(OperatorView::help()); return; }
   Terminal::section("OPERATOR CONSOLE");
   Terminal::row("report / history", "Current checks / last 10 boots");
   Terminal::row("run / storage / ota", "Retest / destructive slot test / arm IO0 confirmation");
@@ -558,33 +672,60 @@ void help() {
   Terminal::println("[i] storage overwrites the inactive OTA slot. ota asks for physical IO0 confirmation after every prerequisite passes.");
   Terminal::println("[i] A failure locks OTA until reboot. No NVS erase, SD format or production settings writes.");
 }
+void showDetails() {
+  bool previous = Terminal::diagnosticsEnabled();
+  Terminal::diagnostics(true);
+  Terminal::section("SUPPORT DETAILS");
+  for (unsigned i = 0; i < Count; ++i) Terminal::result(names[i], results[i], lastDetails[i]);
+  Terminal::row("UPTIME", Terminal::duration(ResetHistory::uptimeMs()));
+  Terminal::row("FREE HEAP", String(ESP.getFreeHeap()));
+  Terminal::row("FREE PSRAM", String(ESP.getFreePsram()));
+  Terminal::row("VERSION URL", versionUrl);
+  Terminal::row("FIRMWARE URL", firmwareUrl);
+  ResetHistory::print();
+  Terminal::diagnostics(previous);
+}
+
 void worker(void *) {
   pauseMs(1500);
   report(ResetLog, ResetHistory::healthy() ? Pass : Fail,
     ResetHistory::healthy() ? "10-boot NVS journal verified; 60 s checkpoints + 1 s warm heartbeat" : "reset history unavailable; OTA locked");
   loadVendingOtaConfig();
+  Terminal::operatorText("  Checking saved settings. Please wait...\n");
   nvsTestAndResume();
-  if (pendingOta) { verifyOtaBoot(); summary(); }
+  ResetHistory::print();
+  if (pendingOta) { verifyOtaBoot(); summary(); armOta(); }
   else suite();
-  help();
+  Terminal::operatorText("\n  Type report for results, history for restarts, or help.\n");
   for (;;) {
     while (Serial.available()) {
       char c = Serial.read();
       if (c == '\r' || c == '\n') {
         command.trim();
-        if (command == "report") summary();
+        command.toLowerCase();
+        if (command == "report") { summary(); showUpdateChoice(); }
         else if (command == "history") ResetHistory::print();
         else if (command == "color on") { Terminal::colors(true); summary(); }
         else if (command == "color off") { Terminal::colors(false); summary(); }
         else if (command == "run") suite();
-        else if (command == "storage") { testOtaStorage(); summary(); }
-        else if (command == "ota") armOta();
+        else if (command == "wifi") { testNetwork(true); summary(); armOta(); }
+        else if (command == "storage") {
+          if (Terminal::diagnosticsEnabled()) { testOtaStorage(); summary(); }
+          else Terminal::operatorText(OperatorView::card("SUPPORT COMMAND", "This check is for service staff. Contact support for help."));
+        }
+        else if (command == "ota" || command == "install") armOta();
+        else if (command == "skip" || command == "no" || command == "n") skipOta();
+        else if (command == "details") showDetails();
+        else if (command == "details on") { Terminal::diagnostics(true); showDetails(); }
+        else if (command == "details off") { Terminal::diagnostics(false); summary(); }
         else if (command.length()) help();
         command = "";
       } else if (command.length() < 40) command += c;
     }
-    if (!ResetHistory::healthy() && results[ResetLog] != Fail)
+    if (!ResetHistory::healthy() && results[ResetLog] != Fail) {
       report(ResetLog, Fail, "background checkpoint failed; OTA locked");
+      showUpdateChoice();
+    }
     pollOtaButton();
     pauseMs(20);
   }
@@ -597,9 +738,9 @@ void setup() {
   Terminal::banner(FACTORY_IMAGE_ID);
   ResetHistory::begin(static_cast<uint32_t>(esp_reset_reason()), FACTORY_IMAGE_ID, names, Count);
   ResetHistory::results(0, 0, Count, "startup");
-  ResetHistory::print();
   if (xTaskCreate(worker, "factory-check", 12288, nullptr, 1, nullptr) != pdPASS) {
     ResetHistory::results(0, 1, Count - 1, "factory task allocation failed");
+    Terminal::operatorText(OperatorView::card("CHECKS COULD NOT START", "Switch the power off and contact support."), Fail);
     Terminal::println("[!] FAIL | RTOS | factory task allocation failed");
   }
 }

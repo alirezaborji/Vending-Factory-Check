@@ -32,6 +32,10 @@ g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_policy.cpp -o /tm
 /tmp/factory-ota-policy
 g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_reset_journal.cpp -o /tmp/factory-reset-journal
 /tmp/factory-reset-journal
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_operator_view.cpp -o /tmp/factory-operator-view
+/tmp/factory-operator-view
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_confirmation.cpp -o /tmp/factory-ota-confirmation
+/tmp/factory-ota-confirmation
 python3 -m unittest discover -s tests -v
 pio run -e factory-a -e factory-b
 ```

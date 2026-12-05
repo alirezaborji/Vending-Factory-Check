@@ -1,0 +1,116 @@
+OPERATOR SCREEN PREVIEW - SAMPLE DATA
+
++------------------------------------------------------------+
+|  ROBOT MARKET  /  DEVICE CHECK                             |
+|                                                            |
+|  Keep the power connected. Follow the button prompts.      |
++------------------------------------------------------------+
+
+  Checking the device. Please wait...
+
+  Saved settings          [ OK ]
+  Memory                  [ OK ]
+  SD card                 [ OK ]
+
++------------------------------------------------------------+
+|  YOUR TURN                                                 |
+|                                                            |
+|  Press the IO0 button now, then release it. You have 30    |
+|  seconds.                                                  |
++------------------------------------------------------------+
+  Button                  [ OK ]
+  Wi-Fi                   [ OK ]
+  Software update         [ OK ]
+
++------------------------------------------------------------+
+|  DEVICE CHECK RESULTS                                      |
++------------------------------------------------------------+
+|  Saved settings          [ OK ]                            |
+|  Memory                  [ OK ]                            |
+|  SD card                 [ OK ]                            |
+|  Button                  [ OK ]                            |
+|  Wi-Fi                   [ OK ]                            |
+|  Software update         [ OK ]                            |
++------------------------------------------------------------+
+|  CHECKS PASSED                                             |
+|  Ready to install the vending software.                    |
+|                                                            |
+|  Running for: 1 h 02 min                                   |
++------------------------------------------------------------+
+
++------------------------------------------------------------+
+|  RUN THE SOFTWARE UPDATE?                                  |
+|                                                            |
+|  YES: Press and release IO0 to install the vending         |
+|  software.                                                 |
+|  NO: Type skip, then send it.                              |
+|                                                            |
+|  Use a new button press after this question appears.       |
+|  Keep the power connected during installation.             |
++------------------------------------------------------------+
+
++------------------------------------------------------------+
+|  RECENT RESTARTS                                           |
+|  Newest first. Up to 10 runs are saved.                    |
++------------------------------------------------------------+
+|  #3   Running now                   1 min 05 sec           |
+|  #2   Automatic check restart       2 h 00 min             |
+|  #1   Low supply voltage            1 h 00 min             |
++------------------------------------------------------------+
+|  Running times are the last saved times.                   |
+|  A sudden power cut can lose the final minute.             |
++------------------------------------------------------------+
+
+EXAMPLE: A CARD NEEDS ATTENTION
+
++------------------------------------------------------------+
+|  DEVICE CHECK RESULTS                                      |
++------------------------------------------------------------+
+|  Saved settings          [ OK ]                            |
+|  Memory                  [ OK ]                            |
+|  SD card                 [ CHECK ]                         |
+|  Button                  [ OK ]                            |
+|  Wi-Fi                   [ OK ]                            |
+|  Software update         [ OK ]                            |
++------------------------------------------------------------+
+|  NEEDS ATTENTION                                           |
+|  Software will not be installed.                           |
+|                                                            |
+|  The SD card needs attention. Ask support to check the     |
+|  card.                                                     |
+|                                                            |
+|  Running for: 2 min 00 sec                                 |
++------------------------------------------------------------+
+
++------------------------------------------------------------+
+|  SOFTWARE UPDATE IS BLOCKED                                |
+|  No update will start. These checks need attention:        |
+|                                                            |
+|  - SD card: needs attention                                |
+|                                                            |
+|  Resolve the issue, then restart and complete the checks.  |
++------------------------------------------------------------+
+
+EXAMPLE: WI-FI SETUP AFTER A CONNECTION PROBLEM
+
++------------------------------------------------------------+
+|  CONNECT TO WI-FI                                          |
+|                                                            |
+|  Enter the Wi-Fi network name (SSID), then send it. Type   |
+|  /cancel to finish without Wi-Fi. Each entry has a         |
+|  3-minute time limit.                                      |
++------------------------------------------------------------+
+
++------------------------------------------------------------+
+|  WI-FI PASSWORD                                            |
+|                                                            |
+|  Enter the password, then send it. The device will not     |
+|  print the password. For an open network, send an empty    |
+|  line. Type /cancel to stop.                               |
++------------------------------------------------------------+
+
++------------------------------------------------------------+
+|  WI-FI CONNECTED                                           |
+|  Connection successful.                                    |
+|  IP address: 192.168.1.128                                 |
++------------------------------------------------------------+

@@ -1,10 +1,14 @@
 #pragma once
 #include <Arduino.h>
 #include "reset_journal.h"
+#include <string>
 
 namespace Terminal {
 void begin();
 void colors(bool enabled);
+void diagnostics(bool enabled);
+bool diagnosticsEnabled();
+void operatorText(const std::string &text, uint8_t mood = 0);
 void banner(const char *image);
 void section(const char *title);
 void println(const String &text = "");

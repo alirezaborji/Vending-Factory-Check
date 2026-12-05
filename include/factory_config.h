@@ -6,7 +6,7 @@
 #include "factory_local.h"
 #endif
 #ifndef FACTORY_TERMINAL_COLOR
-#define FACTORY_TERMINAL_COLOR 1
+#define FACTORY_TERMINAL_COLOR 0
 #endif
 #ifndef FACTORY_WIFI_SSID
 #define FACTORY_WIFI_SSID ""
@@ -35,6 +35,7 @@
 #endif
 // Matches Vending endpoints/TLS policy; no application sources are imported.
 constexpr uint32_t NetworkTimeoutMs = 15000;
+constexpr uint32_t WifiEntryIdleTimeoutMs = 180000;
 constexpr uint32_t ButtonTimeoutMs = 30000;
 constexpr size_t MinimumPsramBytes = 4 * 1024 * 1024;
 constexpr size_t PsramReserveBytes = 256 * 1024;
