@@ -21,11 +21,21 @@ flashes devices or publishes firmware binaries.
 The pioarduino platform is pinned in `platformio.ini`. Upgrade it in a focused PR
 with CI and device evidence; do not switch back to the moving `stable` URL.
 
+Reset journal layout and test-bit ordering are versioned persistent data. Bump
+the format version or provide an explicit migration when changing their meaning;
+never silently erase an existing journal to recover an incompatible format.
+
 ## Validation
 
 ```bash
 g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_policy.cpp -o /tmp/factory-ota-policy
 /tmp/factory-ota-policy
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_reset_journal.cpp -o /tmp/factory-reset-journal
+/tmp/factory-reset-journal
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_operator_view.cpp -o /tmp/factory-operator-view
+/tmp/factory-operator-view
+g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_confirmation.cpp -o /tmp/factory-ota-confirmation
+/tmp/factory-ota-confirmation
 python3 -m unittest discover -s tests -v
 pio run -e factory-a -e factory-b
 ```

@@ -25,6 +25,22 @@ jobs:
           /tmp/factory-ota-policy
       - name: HTTP fixture tests
         run: python3 -m unittest discover -s tests -v
+      - name: Persistent reset journal tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -I include tests/test_reset_journal.cpp -o /tmp/factory-reset-journal
+          /tmp/factory-reset-journal
+      - name: Operator screen tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_operator_view.cpp -o /tmp/factory-operator-view
+          /tmp/factory-operator-view
+      - name: IO0 update confirmation tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_ota_confirmation.cpp -o /tmp/factory-ota-confirmation
+          /tmp/factory-ota-confirmation
+      - name: Wi-Fi credential entry tests
+        run: |
+          g++ -std=c++17 -Wall -Wextra -Werror -I include tests/test_wifi_entry.cpp -o /tmp/factory-wifi-entry
+          /tmp/factory-wifi-entry
   firmware:
     runs-on: ubuntu-latest
     timeout-minutes: 25
